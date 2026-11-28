@@ -64,21 +64,33 @@ def _flush_stdio() -> None:
 
 
 def _connect_control(timeout: float = 5.0) -> tuple[socket.socket, int]:
+    import time as _time
+
     try:
-        port = daemon_mod.read_control_port()
+        port = daemon_mod.read_control_port(clear_stale=False)
     except RuntimeError as e:
         raise click.ClickException(f"daemon not running ({e}).\nstart it with:  one-link daemon")
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    try:
-        s.connect(("127.0.0.1", port))
-    except OSError as e:
-        raise click.ClickException(
-            f"could not reach daemon on 127.0.0.1:{port}: {e}\n"
-            f"is the daemon running? try:  one-link daemon"
-        )
-    s.settimeout(timeout)
-    return s, port
+    backoff_s = (0.1, 0.4)
+    last_exc: OSError | None = None
+    for attempt in range(len(backoff_s) + 1):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        try:
+            s.connect(("127.0.0.1", port))
+            s.settimeout(timeout)
+            return s, port
+        except OSError as e:
+            last_exc = e
+            try:
+                s.close()
+            except OSError:
+                pass
+            if attempt < len(backoff_s):
+                _time.sleep(backoff_s[attempt])
+    raise click.ClickException(
+        f"could not reach daemon on 127.0.0.1:{port}: {last_exc}\n"
+        f"is the daemon running? try:  one-link daemon"
+    )
 
 
 def _force_kill_windows_pid(pid: int) -> None:

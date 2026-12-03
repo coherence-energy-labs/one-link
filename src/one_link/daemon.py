@@ -492,6 +492,11 @@ OUTBOUND_SESSION_OPEN_WAIT_ROUNDS = 6
 # on every reconnect, so a dead row cannot drive a reconnect storm.
 RESUME_EOF_BACKOFF_BASE_S = 5.0
 RESUME_EOF_BACKOFF_MAX_S = 300.0
+# A periodic folder push whose channel dies mid-sync (peer closes after
+# MANIFEST_WANTS) backs off on a widening cadence instead of re-dialling each
+# 30s cycle against a peer that is not ready.
+FOLDER_SYNC_INTERRUPT_BACKOFF_BASE_S = 30.0
+FOLDER_SYNC_INTERRUPT_BACKOFF_MAX_S = 600.0
 # A keepalive PING must never block on a socket that is no longer draining;
 # the frame is tiny, so anything beyond a moment means the channel is gone.
 KEEPALIVE_SEND_DEADLINE_S = 2.0
@@ -30354,6 +30359,52 @@ class Daemon:
                 f"{folder_name}\0{peer_fp}".encode("utf-8"),
             ).hexdigest()
         )
+        if background:
+            # Convergence skip: the periodic reconciliation loop must not
+            # re-dial a folder we already pushed to this peer unchanged. Every
+            # such dial opens a fresh encrypted channel; on 2026-12-02 an idle
+            # pair re-dialled each shared folder every 30s for no reason and
+            # the peer tore each one down. A manual sync (background=False)
+            # always runs.
+            with contextlib.suppress(Exception):
+                prior_raw = checkpoint_state.get_setting(checkpoint_key)
+                if prior_raw:
+                    prior = json.loads(prior_raw)
+                    if (
+                        prior.get("status") == "complete"
+                        and prior.get("merkle_root") == merkle_root
+                        and int(prior.get("entries") or -1) == len(entries)
+                    ):
+                        return {
+                            "ok": True,
+                            "wants": 0,
+                            "blobs_sent": 0,
+                            "merkle_root": merkle_root,
+                            "skipped": "converged",
+                            "activity_recorded": False,
+                        }
+                    # Transient-interruption backoff: if this (folder, peer)
+                    # keeps dying on the wire mid-sync (the peer closing its
+                    # channel after MANIFEST_WANTS), do not re-dial every
+                    # cycle. Wait out a growing window keyed on the same
+                    # merkle root; a real local change resets it because the
+                    # root differs.
+                    if (
+                        prior.get("status") == "interrupted"
+                        and prior.get("merkle_root") == merkle_root
+                    ):
+                        next_ms = int(prior.get("next_attempt_ms") or 0)
+                        if next_ms > int(time.time() * 1000):
+                            return {
+                                "ok": False,
+                                "error": "folder sync backing off after "
+                                         "transient interruption",
+                                "wants": 0,
+                                "blobs_sent": 0,
+                                "merkle_root": merkle_root,
+                                "skipped": "backoff",
+                                "activity_recorded": False,
+                            }
 
         def _record_transfer() -> None:
             """Create the user-visible row exactly once, before blob bytes.
@@ -30920,13 +30971,42 @@ class Daemon:
                         "background": bool(background),
                     },
                 )
+            # A transport that dies mid-handshake (EOF between frames, reset)
+            # is retryable, not a permanent folder failure. Marking it
+            # "interrupted" keeps the reconciliation loop trying with its own
+            # cadence instead of pinning the folder to a terminal failed state
+            # after one flaky peer close (2026-12-02 field diagnosis: every
+            # paper push ended "failed: 0 bytes read on a total of 4 expected
+            # bytes" although the peer was simply re-dialling).
+            transient = _is_transient_send_error(e)
             with contextlib.suppress(Exception):
                 _checkpoint(
-                    "failed",
+                    "interrupted" if transient else "failed",
                     wants_count=len(wants),
                     sent_count=blobs_sent,
                     error=str(e),
                 )
+                if transient:
+                    # Record a bounded exponential backoff so a peer that
+                    # keeps closing its channel mid-sync is retried on a
+                    # widening cadence instead of every 30s cycle.
+                    prior_raw = checkpoint_state.get_setting(checkpoint_key)
+                    prior = json.loads(prior_raw) if prior_raw else {}
+                    streak = int(prior.get("interrupt_streak") or 0) + 1
+                    delay_s = min(
+                        FOLDER_SYNC_INTERRUPT_BACKOFF_MAX_S,
+                        FOLDER_SYNC_INTERRUPT_BACKOFF_BASE_S
+                        * (2 ** min(streak - 1, 6)),
+                    )
+                    prior.update({
+                        "interrupt_streak": streak,
+                        "next_attempt_ms": int(time.time() * 1000)
+                        + int(delay_s * 1000),
+                    })
+                    checkpoint_state.set_setting(
+                        checkpoint_key,
+                        json.dumps(prior, separators=(",", ":"), sort_keys=True),
+                    )
             return {"ok": False, "error": str(e), "blobs_sent": blobs_sent}
 
     async def send_file(

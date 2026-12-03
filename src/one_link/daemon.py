@@ -35734,10 +35734,43 @@ class Daemon:
             log.warning("state init failed (continuing without persistence): %s", e)
             self.state = None
 
-        self._peer_server = await asyncio.start_server(
-            self._accepted_connections.tracking(self._handle_peer),
-            host="0.0.0.0", port=0,  # nosec B104
-        )
+        # Stable listen port (2026-12-02 field fix): binding port=0 assigned a
+        # fresh ephemeral port on EVERY start, so each daemon restart rotated
+        # our advertised endpoint (observed 49975/65181/56321/56381/52010/
+        # 50211/55823 in one day). A peer that caches our last endpoint then
+        # dials a dead port and drops messages until discovery re-converges.
+        # Reuse the port we published last time when it is free; only fall
+        # back to an ephemeral port when it is genuinely taken (another
+        # instance, TIME_WAIT from a hard kill, or a squatter).
+        peer_server = None
+        previous_peer_port = 0
+        with contextlib.suppress(Exception):
+            raw = _read_runtime_ascii_scalar(_peer_port_path())
+            candidate = int(raw.strip()) if raw.strip() else 0
+            if 1024 <= candidate < 65536:
+                previous_peer_port = candidate
+        if previous_peer_port:
+            try:
+                peer_server = await asyncio.start_server(
+                    self._accepted_connections.tracking(self._handle_peer),
+                    host="0.0.0.0", port=previous_peer_port,  # nosec B104
+                )
+                log.info(
+                    "peer server reusing stable port %d", previous_peer_port,
+                )
+            except OSError as exc:
+                log.warning(
+                    "peer server could not reuse port %d (%s); "
+                    "falling back to an ephemeral port",
+                    previous_peer_port, exc,
+                )
+                peer_server = None
+        if peer_server is None:
+            peer_server = await asyncio.start_server(
+                self._accepted_connections.tracking(self._handle_peer),
+                host="0.0.0.0", port=0,  # nosec B104
+            )
+        self._peer_server = peer_server
         peer_port = self._peer_server.sockets[0].getsockname()[1]
         _publish_runtime_ascii_scalar(_peer_port_path(), str(peer_port))
         # Seed ``_rendezvous_peer_port`` from the actual peer-server

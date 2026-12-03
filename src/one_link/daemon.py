@@ -440,10 +440,14 @@ HANDSHAKE_DEADLINE_OUTBOUND_S = 8.0
 FILE_ACK_DEADLINE_S = 30.0
 # How long a SENDER keeps an offered file's session open after the
 # receiver replies FILE_OFFER_HELD (i.e. it's waiting for the user on
-# the other end to accept). Generous so a human has time to click; if
-# they don't decide in this window the send times out and retries
-# later (the receiver re-shows the pending prompt on the retry).
-FILE_OFFER_ACCEPT_WAIT_S = 300.0
+# the other end to accept). This window holds the shared outbound session
+# lock, so it also bounds how long an interactive chat send can be starved
+# behind a pending offer. Kept tunable; the default is generous enough for a
+# human to click but not so long that an unattended offer wedges chat for
+# five minutes.
+FILE_OFFER_ACCEPT_WAIT_S = env_float(
+    "ONE_LINK_FILE_OFFER_ACCEPT_WAIT_S", 300.0, minimum=5.0, maximum=3600.0
+)
 
 FILE_SEND_TOTAL_DEADLINE_S = 600.0
 FILE_FINAL_ACK_MIN_GRACE_S = 120.0
@@ -25202,13 +25206,36 @@ class Daemon:
             self._peer_keepalive_loop(peer_fp),
         )
 
+    @staticmethod
+    def _channel_can_initiate(channel: ch.Channel) -> bool:
+        """Whether we may write application/control frames on `channel` now.
+
+        A Double-Ratchet responder (Bob) has no sending chain until Alice's
+        first authenticated frame arrives; `channel.send` blocks inside
+        ``_wait_for_outbound_mode`` until then. A keepalive must never pick
+        such a channel — doing so parks a coroutine (and, on the shared
+        outbound session, the session lock) on a wait that may never end.
+        """
+        phase = getattr(channel, "_dr_cutover_phase", None)
+        if phase in (None, "legacy", "ratchet_ready"):
+            return True
+        return False
+
     def _live_channel_for_keepalive(self, peer_fp: str) -> ch.Channel | None:
-        """Prefer the outbound session; fall back to an inbound channel."""
+        """Pick a channel we can actually send a PING on right now.
+
+        Prefer the outbound session; fall back to an inbound channel — but
+        only one that is send-ready (see _channel_can_initiate)."""
         sess = self._outbound_sessions.get(peer_fp)
-        if sess is not None and not sess.retired:
+        if (
+            sess is not None
+            and not sess.retired
+            and self._channel_can_initiate(sess.channel)
+        ):
             return sess.channel
         for channel in reversed(self._inbound_live_channels.get(peer_fp) or ()):
-            return channel
+            if self._channel_can_initiate(channel):
+                return channel
         return None
 
     async def _peer_keepalive_loop(self, peer_fp: str) -> None:

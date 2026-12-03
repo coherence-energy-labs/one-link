@@ -1309,3 +1309,46 @@ async def test_keepalive_task_exits_when_peer_has_no_channel(
     await asyncio.wait_for(task, timeout=2.0)
     assert them.fingerprint not in daemon._peer_keepalive_tasks
     await daemon.stop()
+
+
+@pytest.mark.asyncio
+async def test_ack_timeout_does_not_resend_text(
+    tmp_path: Path, monkeypatch,
+):
+    """A TEXT whose frame reached the peer but whose ACK is late must NOT be
+    resent. Resending is what produced the 2026-12-02 duplicate storm: the
+    peer received the message 2-3 times, 30s apart, and its (late) ACK never
+    reached us in the 2s foreground window. send_text must report
+    sent-unconfirmed instead of raising and retrying."""
+    import one_link.daemon as _d
+
+    me = _new_identity()
+    them = _new_identity()
+    daemon = Daemon(me)
+    daemon.state = State(db_path=tmp_path / "state.db")
+    daemon.state.upsert_peer(
+        fingerprint=them.fingerprint,
+        short_id=them.short_id,
+        pubkey=them.public_bytes,
+    )
+    daemon.state.set_peer_trust(them.fingerprint, "pinned")
+    peer = Peer(
+        short_id=them.short_id, hostname="peer",
+        address="127.0.0.1", port=9, ed_pub_hex=them.public_bytes.hex(),
+    )
+
+    calls: list[str] = []
+
+    async def _send_to(_peer, msgs):
+        calls.append(str(msgs[0]["id"]))
+        raise _d.MessageDeliveryUnconfirmed(
+            "timed out waiting for ACK from peer", message_id=msgs[0]["id"],
+        )
+
+    monkeypatch.setattr(daemon, "send_to", _send_to)
+
+    result = await daemon.send_text(peer, "only once")
+
+    assert len(calls) == 1, f"TEXT must be sent exactly once, got {len(calls)}"
+    assert result["delivery_state"] == "sent_unconfirmed"
+    assert result["ack"] is None

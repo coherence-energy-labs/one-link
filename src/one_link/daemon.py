@@ -1022,6 +1022,9 @@ def _is_transient_send_error(exc: BaseException) -> bool:
     if isinstance(
         exc, ReceiverCommitError):
         return exc.retryable
+    # Delivered-but-ACK-late is NOT a send failure: resending duplicates.
+    if isinstance(exc, MessageDeliveryUnconfirmed):
+        return False
     if isinstance(
         exc,
         (
@@ -1162,6 +1165,21 @@ class TransferLedgerUnavailableError(RuntimeError):
     def __init__(self, message: str, *, staged_path: Path | None = None):
         super().__init__(message)
         self.staged_path = staged_path
+
+
+class MessageDeliveryUnconfirmed(RuntimeError):
+    """A frame was written to the wire but its ACK did not arrive in time.
+
+    Distinct from a send failure: the peer very likely received the message.
+    Retrying it on a fresh channel (as a plain timeout does) is what produced
+    the duplicate deliveries observed on 2026-12-02 — the peer's ACK was simply
+    late because it was busy, and our resend created a second copy. Callers
+    must treat this as terminal-but-unconfirmed, never as "not delivered".
+    """
+
+    def __init__(self, message: str, *, message_id: str | None = None):
+        super().__init__(message)
+        self.message_id = message_id
 
 
 class FolderArchiveCommitError(RuntimeError):
@@ -25682,8 +25700,12 @@ class Daemon:
                     while True:
                         remaining = ack_deadline - time.monotonic()
                         if remaining <= 0:
-                            raise asyncio.TimeoutError(
-                                f"timed out waiting for ACK from {peer.short_id}"
+                            # The frame is already on the wire; only the ACK
+                            # is late. Signal unconfirmed delivery (not a send
+                            # failure) so callers do not resend a duplicate.
+                            raise MessageDeliveryUnconfirmed(
+                                f"timed out waiting for ACK from {peer.short_id}",
+                                message_id=str(m.get("id") or "") or None,
                             )
                         raw_ack = await asyncio.wait_for(
                             sess.channel.recv(),
@@ -25755,6 +25777,11 @@ class Daemon:
                 self._schedule_resume_paused(sess.peer_fp)
                 self._schedule_outbox_flush(sess.peer_fp)
                 return results
+        except MessageDeliveryUnconfirmed:
+            # Frame written, ACK late. Keep the channel: it is healthy and a
+            # late ACK may still arrive for a subsequent frame; tearing it
+            # down here is what made the next attempt re-dial and duplicate.
+            raise
         except Exception:
             await self._drop_outbound_session(sess.peer_fp)
             raise
@@ -28743,6 +28770,20 @@ class Daemon:
             try:
                 acks = await self.send_to(peer, [m])
                 return {"sent": m, "ack": acks[0] if acks else None}
+            except MessageDeliveryUnconfirmed as exc:
+                # The TEXT reached the peer; only its ACK was late. Resending
+                # would deliver a second copy (the observed duplicate storm).
+                # Treat it as sent-but-unconfirmed and stop retrying.
+                log.info(
+                    "TEXT to %s written but ACK unconfirmed (%s); "
+                    "not resending to avoid a duplicate",
+                    peer.short_id, exc,
+                )
+                return {
+                    "sent": m,
+                    "ack": None,
+                    "delivery_state": "sent_unconfirmed",
+                }
             except Exception as exc:
                 if not _is_transient_send_error(exc) or attempt >= 1:
                     raise

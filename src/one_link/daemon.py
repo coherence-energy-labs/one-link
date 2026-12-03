@@ -500,6 +500,13 @@ FOLDER_SYNC_INTERRUPT_BACKOFF_MAX_S = 600.0
 # A keepalive PING must never block on a socket that is no longer draining;
 # the frame is tiny, so anything beyond a moment means the channel is gone.
 KEEPALIVE_SEND_DEADLINE_S = 2.0
+# Interactive sends must not wait indefinitely for the shared outbound-session
+# lock. It is held across a whole file transfer and across a file offer waiting
+# for remote acceptance (up to FILE_OFFER_ACCEPT_WAIT_S); a wedged holder must
+# fail the chat send fast instead of hanging it forever.
+FOREGROUND_SESSION_LOCK_WAIT_S = env_float(
+    "ONE_LINK_SESSION_LOCK_WAIT_S", 5.0, minimum=0.5, maximum=60.0
+)
 # Foreground chat/control sends must not inherit OS/protocol dead-socket
 # timeouts. If a cached session stops answering, fail fast, drop it, and let
 # send_text() retry on a fresh session using the same message id.
@@ -25681,102 +25688,118 @@ class Daemon:
         if peer_fp and not self._capability_allowed(peer_fp, CHAT):
             raise RuntimeError(f"chat capability disabled for peer {peer.short_id}")
         sess = await self._get_outbound_session(peer, flush_pending=False)
+        # Bound the wait for the shared session lock: a wedged holder (a file
+        # offer awaiting remote acceptance, or a keepalive stuck on a bob
+        # channel) must fail the chat fast, not hang it forever.
         try:
-            async with sess.lock:
-                results: list[dict] = []
-                for m in msgs:
-                    send_started = time.monotonic()
-                    # Phase A2: route through the PeerTransport facade
-                    # — the second message-type migration after PING.
-                    # send_to handles text + control messages, the
-                    # next-highest-traffic path after PING. WebRTC
-                    # behavior unchanged; QUIC peers (when capability
-                    # negotiation flips true) route through QuicTransport
-                    # via _send_via_transport.
-                    await self._send_via_transport(
-                        sess.peer_fp, sess.channel, encode_msg(m)
-                    )
-                    ack_deadline = time.monotonic() + FOREGROUND_ACK_DEADLINE_S
-                    while True:
-                        remaining = ack_deadline - time.monotonic()
-                        if remaining <= 0:
-                            # The frame is already on the wire; only the ACK
-                            # is late. Signal unconfirmed delivery (not a send
-                            # failure) so callers do not resend a duplicate.
-                            raise MessageDeliveryUnconfirmed(
-                                f"timed out waiting for ACK from {peer.short_id}",
-                                message_id=str(m.get("id") or "") or None,
-                            )
-                        raw_ack = await asyncio.wait_for(
-                            sess.channel.recv(),
-                            timeout=remaining,
+            await asyncio.wait_for(
+                sess.lock.acquire(), timeout=FOREGROUND_SESSION_LOCK_WAIT_S,
+            )
+        except asyncio.TimeoutError as exc:
+            raise asyncio.TimeoutError(
+                f"outbound session for {peer.short_id} busy for "
+                f"{FOREGROUND_SESSION_LOCK_WAIT_S:g}s"
+            ) from exc
+        except asyncio.CancelledError:
+            # acquire() may have won the lock just as cancellation landed.
+            if sess.lock.locked():
+                sess.lock.release()
+            raise
+        try:
+            results: list[dict] = []
+            for m in msgs:
+                send_started = time.monotonic()
+                # Phase A2: route through the PeerTransport facade
+                # — the second message-type migration after PING.
+                # send_to handles text + control messages, the
+                # next-highest-traffic path after PING. WebRTC
+                # behavior unchanged; QUIC peers (when capability
+                # negotiation flips true) route through QuicTransport
+                # via _send_via_transport.
+                await self._send_via_transport(
+                    sess.peer_fp, sess.channel, encode_msg(m)
+                )
+                ack_deadline = time.monotonic() + FOREGROUND_ACK_DEADLINE_S
+                while True:
+                    remaining = ack_deadline - time.monotonic()
+                    if remaining <= 0:
+                        # The frame is already on the wire; only the ACK
+                        # is late. Signal unconfirmed delivery (not a send
+                        # failure) so callers do not resend a duplicate.
+                        raise MessageDeliveryUnconfirmed(
+                            f"timed out waiting for ACK from {peer.short_id}",
+                            message_id=str(m.get("id") or "") or None,
                         )
-                        ack = decode_msg(raw_ack)
-                        ack_type = str(ack.get("t") or "")
-                        if ack_type == "CAPS":
-                            await self._on_peer_message(sess.channel, ack)
-                            continue
-                        if ack_type != "ACK":
-                            await self._on_peer_message(sess.channel, ack)
-                            continue
-                        if ack.get("of") != m.get("id"):
-                            log.debug(
-                                "ignored stale ACK of=%s while waiting for %s",
-                                ack.get("of"),
-                                m.get("id"),
-                            )
-                            continue
-                        break
-                    if ack.get("rejected"):
-                        raise RuntimeError(str(ack.get("rejected")))
-                    message_type = str(m.get("t") or "")
-                    if (
-                        message_type
-                        in {
-                            "TEXT",
-                            "REACTION",
-                            "EDIT_MSG",
-                            "DELETE_MSG",
-                            "READ_MARKER",
-                            "GROUP_EVENT",
-                            "GROUP_MSG",
-                            "GROUP_KEY_OFFER",
-                        }
-                        and ack.get("durable") is not True
-                    ):
-                        raise RuntimeError(
-                            f"peer returned a non-durable {message_type} acknowledgement"
-                        )
-                    results.append(ack)
-                    sess.messages_sent += 1
-                    sess.last_used = time.time()
-                    self._stamp_pair_health(
-                        sess.peer_fp,
-                        latency_ms=(time.monotonic() - send_started) * 1000.0,
-                        best_route=sess.regime,
+                    raw_ack = await asyncio.wait_for(
+                        sess.channel.recv(),
+                        timeout=remaining,
                     )
-                    # Only durable one-to-one chat history belongs in the
-                    # messages table. Call signaling, TYPING, endpoint/trust
-                    # notices, grants, and other control frames have their own
-                    # state machines (or are intentionally ephemeral); logging
-                    # every ACKed control frame here made those paths an
-                    # unbounded chat-storage bypass. GROUP_* and CAPSULE_* use
-                    # their dedicated durable stores.
-                    if message_type in {
+                    ack = decode_msg(raw_ack)
+                    ack_type = str(ack.get("t") or "")
+                    if ack_type == "CAPS":
+                        await self._on_peer_message(sess.channel, ack)
+                        continue
+                    if ack_type != "ACK":
+                        await self._on_peer_message(sess.channel, ack)
+                        continue
+                    if ack.get("of") != m.get("id"):
+                        log.debug(
+                            "ignored stale ACK of=%s while waiting for %s",
+                            ack.get("of"),
+                            m.get("id"),
+                        )
+                        continue
+                    break
+                if ack.get("rejected"):
+                    raise RuntimeError(str(ack.get("rejected")))
+                message_type = str(m.get("t") or "")
+                if (
+                    message_type
+                    in {
                         "TEXT",
                         "REACTION",
                         "EDIT_MSG",
                         "DELETE_MSG",
                         "READ_MARKER",
-                    }:
-                        ev = self._persist(
-                            msg=m, direction="out", peer_fp=sess.peer_fp,
-                            peer_short_id=peer.short_id,
-                        )
-                        self._broadcast_tail(ev)
-                self._schedule_resume_paused(sess.peer_fp)
-                self._schedule_outbox_flush(sess.peer_fp)
-                return results
+                        "GROUP_EVENT",
+                        "GROUP_MSG",
+                        "GROUP_KEY_OFFER",
+                    }
+                    and ack.get("durable") is not True
+                ):
+                    raise RuntimeError(
+                        f"peer returned a non-durable {message_type} acknowledgement"
+                    )
+                results.append(ack)
+                sess.messages_sent += 1
+                sess.last_used = time.time()
+                self._stamp_pair_health(
+                    sess.peer_fp,
+                    latency_ms=(time.monotonic() - send_started) * 1000.0,
+                    best_route=sess.regime,
+                )
+                # Only durable one-to-one chat history belongs in the
+                # messages table. Call signaling, TYPING, endpoint/trust
+                # notices, grants, and other control frames have their own
+                # state machines (or are intentionally ephemeral); logging
+                # every ACKed control frame here made those paths an
+                # unbounded chat-storage bypass. GROUP_* and CAPSULE_* use
+                # their dedicated durable stores.
+                if message_type in {
+                    "TEXT",
+                    "REACTION",
+                    "EDIT_MSG",
+                    "DELETE_MSG",
+                    "READ_MARKER",
+                }:
+                    ev = self._persist(
+                        msg=m, direction="out", peer_fp=sess.peer_fp,
+                        peer_short_id=peer.short_id,
+                    )
+                    self._broadcast_tail(ev)
+            self._schedule_resume_paused(sess.peer_fp)
+            self._schedule_outbox_flush(sess.peer_fp)
+            return results
         except MessageDeliveryUnconfirmed:
             # Frame written, ACK late. Keep the channel: it is healthy and a
             # late ACK may still arrive for a subsequent frame; tearing it
@@ -25785,6 +25808,10 @@ class Daemon:
         except Exception:
             await self._drop_outbound_session(sess.peer_fp)
             raise
+        finally:
+            # Release the manually-acquired session lock on every exit path.
+            if sess.lock.locked():
+                sess.lock.release()
 
     async def _send_control(self, peer: Peer, msg: dict) -> Optional[bytes]:
         """Open a one-shot connection, send a single control msg, wait for

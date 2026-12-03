@@ -32218,7 +32218,27 @@ class Daemon:
             # send_to() calls or session-keepalive PINGs. Same locking
             # discipline as send_to(); the rest of the application is
             # unaware they're sharing a TCP connection.
-            async with sess.lock:
+            #
+            # 2026-12-03 field fix (one_link peer wedge): the OFFER round
+            # trip is deliberately split from the BODY transfer. While we
+            # wait for a human on the other side to accept, no bytes travel
+            # on this channel, yet holding sess.lock for the whole
+            # FILE_OFFER_ACCEPT_WAIT_S window (default 300 s) starved every
+            # chat send to that peer: send_text blocks in
+            # FOREGROUND_SESSION_LOCK_WAIT_S and the console reported
+            # "outbound session for <peer> busy for 5s". The accept wait now
+            # runs with the lock RELEASED so an unattended file offer can
+            # never wedge interactive chat. The lock is re-taken before any
+            # file byte is written and held across the body + commit.
+            try:
+                await sess.lock.acquire()
+            except asyncio.CancelledError:
+                # acquire() may have won the lock as cancellation landed.
+                if sess.lock.locked():
+                    sess.lock.release()
+                raise
+            lock_held = True
+            try:
                 # Planning and hashing happen before the shared-session lock.
                 # Another retry of the same transfer can therefore finish
                 # while this coroutine is waiting here. Re-read the exact
@@ -32503,17 +32523,29 @@ class Daemon:
                             "last_attempt_ms": now_ms,
                         },
                     )
-                    first_reply = await _await_ack(
-                        channel,
-                        request_id=str(offer.get("id")),
-                        expected_types={
-                            "ACK",
-                            "FILE_WANTS",
-                            "FILE_DECLINED",
-                            *({"BLOOM_INIT_FILTER"} if bloom_response_capable else set()),
-                        },
-                        deadline=FILE_OFFER_ACCEPT_WAIT_S,
-                    )
+                    # No bytes move during this wait, so the shared session
+                    # lock must not be held: an unattended offer would
+                    # otherwise starve chat for the whole accept window.
+                    sess.lock.release()
+                    lock_held = False
+                    try:
+                        first_reply = await _await_ack(
+                            channel,
+                            request_id=str(offer.get("id")),
+                            expected_types={
+                                "ACK",
+                                "FILE_WANTS",
+                                "FILE_DECLINED",
+                                *({"BLOOM_INIT_FILTER"} if bloom_response_capable else set()),
+                            },
+                            deadline=FILE_OFFER_ACCEPT_WAIT_S,
+                        )
+                    finally:
+                        # Re-take before any body byte. A concurrent chat
+                        # send may have taken it; we queue behind it, which
+                        # is correct and bounded by the same deadline.
+                        await sess.lock.acquire()
+                        lock_held = True
                 if first_reply.get("t") == "FILE_DECLINED":
                     raise RuntimeError("peer rejected file offer: declined by recipient")
 
@@ -33601,6 +33633,9 @@ class Daemon:
                     report=transfer_report,
                     ok=delivery_confirmed,
                 )
+            finally:
+                if lock_held:
+                    sess.lock.release()
 
             self._assert_file_signature(path, file_sig)
             final_status = "complete" if delivery_confirmed else "failed"

@@ -32,6 +32,7 @@ from one_link.daemon import (
 from one_link.discovery import Peer
 from one_link.identity import Identity, fingerprint_of
 from one_link.state import State
+from one_link.wire import decode_msg, encode_msg, make_msg
 
 
 def _new_identity() -> Identity:
@@ -1352,3 +1353,97 @@ async def test_ack_timeout_does_not_resend_text(
     assert len(calls) == 1, f"TEXT must be sent exactly once, got {len(calls)}"
     assert result["delivery_state"] == "sent_unconfirmed"
     assert result["ack"] is None
+
+
+@pytest.mark.asyncio
+async def test_file_offer_accept_wait_releases_session_lock(
+    tmp_path: Path, monkeypatch,
+):
+    """Waiting for the receiver to accept a file offer must not hold the
+    shared outbound session lock.
+
+    Live field bug (2026-12-03): _send_file_once held ``sess.lock`` for the
+    whole FILE_OFFER_ACCEPT_WAIT_S window (default 300 s) while it waited
+    for a human on the other machine. Every chat to that peer then failed
+    with "outbound session for <peer> busy for 5s", because send_text
+    could not take the lock. The accept wait moves no bytes, so it must run
+    with the lock released and re-take it only for the file body.
+
+    The failure this pins: while the offer is waiting, the lock is still
+    held, so `sess.lock.locked()` is True."""
+    me, them, peer = _peer_identity_pair()
+    daemon = Daemon(me)
+    daemon.state = State(db_path=tmp_path / "state.db")
+    daemon.state.upsert_peer(
+        fingerprint=them.fingerprint,
+        short_id=them.short_id,
+        pubkey=them.public_bytes,
+    )
+    daemon.state.set_peer_trust(them.fingerprint, "pinned")
+
+    held_offer = asyncio.Event()
+    in_accept_wait = asyncio.Event()
+    lock_free_in_wait: list[bool] = []
+    state = {"offer_id": None}
+
+    async def _recv() -> bytes:
+        # First recv is the FILE_OFFER; remember its id so our reply
+        # correlates (the sender drops replies whose `of` does not match).
+        if state["offer_id"] is None:
+            state["offer_id"] = _last_sent_id.get("id")
+            return encode_msg(make_msg(
+                "FILE_OFFER_HELD", them.short_id, of=state["offer_id"],
+            ))
+        # We are now inside the accept wait. Sampling the lock HERE is the
+        # assertion that matters: without the fix _send_file_once still holds
+        # sess.lock across this await.
+        in_accept_wait.set()
+        lock_free_in_wait.append(not sess.lock.locked())
+        await asyncio.sleep(3600)  # never resolves; the test cancels
+        raise AssertionError("unreachable")
+
+    _last_sent_id: dict = {}
+
+    class _OfferRecordingChannel(_ScriptedChannel):
+        async def send(self, payload: bytes) -> None:
+            try:
+                _last_sent_id["id"] = decode_msg(payload).get("id")
+            except Exception:
+                pass
+            await super().send(payload)
+
+    sess = OutboundSession(
+        peer_fp=them.fingerprint,
+        peer=peer,
+        channel=_OfferRecordingChannel(on_recv=_recv),  # type: ignore[arg-type]
+        lock=asyncio.Lock(),
+        last_used=time.time(),
+        regime="lan",
+    )
+    daemon._outbound_sessions[them.fingerprint] = sess
+
+    src = tmp_path / "offer.bin"
+    src.write_bytes(b"payload" * 512)
+
+    send = asyncio.create_task(daemon.send_file(peer, src))
+    try:
+        await asyncio.wait_for(in_accept_wait.wait(), 10.0)
+    finally:
+        send.cancel()
+        with _contextlib.suppress(asyncio.CancelledError, Exception):
+            await send
+
+    assert lock_free_in_wait == [True], (
+        "session lock must be released while the file offer is waiting for "
+        "the receiver to accept; holding it starves chat with "
+        "'outbound session busy'"
+    )
+    await daemon.stop()
+
+async def _wait_until(predicate, *, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met before timeout")

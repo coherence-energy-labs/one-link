@@ -480,6 +480,21 @@ PRIOR_INDEX_INTERVAL_S = 120.0
 # short (1.5s) so a real failure forces a fast reopen.
 OUTBOUND_SESSION_PING_AFTER_S = 30.0
 OUTBOUND_SESSION_PING_DEADLINE_S = 1.5
+# A caller that finds another coroutine already dialing this peer waits for
+# that dial to finish instead of starting a competing handshake. The wait is
+# bounded so a wedged dial can never capture interactive sends forever.
+OUTBOUND_SESSION_DIAL_WAIT_S = 10.0
+# Maximum re-check rounds in _get_outbound_session (dial waiter + probe
+# displacement). Each round either returns a session or rejoins the queue.
+OUTBOUND_SESSION_OPEN_WAIT_ROUNDS = 6
+# A paused outbound transfer whose resume keeps failing on the wire (EOF
+# between offer and receipt) is retried with exponential backoff instead of
+# on every reconnect, so a dead row cannot drive a reconnect storm.
+RESUME_EOF_BACKOFF_BASE_S = 5.0
+RESUME_EOF_BACKOFF_MAX_S = 300.0
+# A keepalive PING must never block on a socket that is no longer draining;
+# the frame is tiny, so anything beyond a moment means the channel is gone.
+KEEPALIVE_SEND_DEADLINE_S = 2.0
 # Foreground chat/control sends must not inherit OS/protocol dead-socket
 # timeouts. If a cached session stops answering, fail fast, drop it, and let
 # send_text() retry on a fresh session using the same message id.
@@ -3060,6 +3075,11 @@ class OutboundSession:
     # surfaces "Unclosed client session" warnings as test ends race
     # with task finally-blocks.
     relay_pump_task: asyncio.Task | None = None
+    # Set once some coroutine has claimed this session for teardown. The
+    # channel must be closed exactly once; the interactive send path, the
+    # liveness probe path, and the inbound-side replacement path all race
+    # to retire a dead session.
+    retired: bool = False
 
 
 def _harden_process_dumpability() -> None:
@@ -3285,6 +3305,11 @@ class Daemon:
         # reciprocal announcements so pinned peers converge again
         # automatically.
         self._quic_endpoint_reply_last_ms: dict[str, int] = {}
+        # Last endpoint+QUIC payload told to each peer. A reciprocal reply is
+        # suppressed while this is unchanged, so two healthy daemons do not
+        # answer each other's ENDPOINT_UPDATE forever (see
+        # _reply_endpoint_update_to_peer).
+        self._quic_endpoint_reply_payload: dict[str, tuple] = {}
         # Bounded ring of recent is_paired callback hits:
         # (timestamp_ms, fingerprint_bytes). The accept loop uses
         # the most-recent entry to map an inbound Connection back
@@ -3538,10 +3563,19 @@ class Daemon:
         # each dial a new TCP connection + run a fresh handshake, and
         # the LAST one wins in the dict — leaving N-1 orphaned channels
         # whose follow-up ACK reads fail with EOF when the peer's
-        # per-fp inbound cap kicks in. Hold this lock around the
-        # check-or-create critical section so concurrent callers
-        # collapse onto a single fresh session.
+        # per-fp inbound cap kicks in. ``_outbound_session_dialing``
+        # arbitrates which caller owns the dial (an Event, not a held
+        # Lock, so no interactive send ever waits behind network I/O).
+        self._outbound_session_dialing: dict[str, asyncio.Event] = {}
+        # Kept for revoke-time pruning compatibility; the interactive
+        # path no longer takes this lock across probes or dials.
         self._outbound_session_create_locks: dict[str, asyncio.Lock] = {}
+        # One keepalive task per authenticated peer. The inbound receive
+        # loop closes a channel that has been silent for PEER_IDLE_S; a
+        # genuinely idle, healthy pair produces no traffic, so without a
+        # locally originated PING both ends tear down the channel every
+        # two minutes and reconnect forever.
+        self._peer_keepalive_tasks: dict[str, asyncio.Task] = {}
         # Bundle 56: signed-capability-grant store. Daemons accept
         # grants from peers (typically over the existing channel
         # frame format) and consult the store from
@@ -3681,6 +3715,10 @@ class Daemon:
         # peer fingerprint. Tracks background verification tasks.
         self._endpoint_verify_tasks: set[asyncio.Task] = set()
         self._endpoint_verify_sem = asyncio.Semaphore(8)
+        # (peer_fp, host, port) already verified, and those currently being
+        # verified. Prevents re-dialing an endpoint on every re-announcement.
+        self._endpoint_verify_ok: set[tuple[str, str, int]] = set()
+        self._endpoint_verify_inflight: set[tuple[str, str, int]] = set()
         self._endpoint_announcement_signature: tuple[str, ...] = ()
         # Route-bootstrap replay defense. QR/audio/BLE tokens are short-lived,
         # signed route hints, but they can be photographed or retransmitted.
@@ -7559,6 +7597,11 @@ class Daemon:
         self._inbound_peer_count += 1
         self._inbound_per_fp[peer_fp] = existing_for_fp + 1
         self._inbound_live_channels.setdefault(peer_fp, []).append(channel)
+        # Keep this channel off the PEER_IDLE_S chopping block. The peer
+        # (Alice) originates PINGs too once it has a live channel, but a
+        # peer that only ever dials us still needs our PONGs to reset its
+        # read deadline.
+        self._ensure_peer_keepalive(peer_fp)
         if self.state is not None:
             try:
                 hostname: str | None = None
@@ -7606,6 +7649,9 @@ class Daemon:
             channel.note_caps_sent()
             channel.maybe_activate_ratchet()
             caps_validated = False
+            frames_in = 0
+            channel_started = time.monotonic()
+            close_reason = "unknown"
             while True:
                 try:
                     # v0.20.7 (security audit H4): bounded read deadline.
@@ -7620,17 +7666,29 @@ class Daemon:
                         channel.recv(), timeout=read_deadline_s
                     )
                 except asyncio.IncompleteReadError:
+                    close_reason = "peer_closed_eof"
                     break
                 except asyncio.TimeoutError:
+                    close_reason = "idle"
                     log.info(
                         "peer %s idle for %.0fs, closing channel",
                         channel.peer_short_id, read_deadline_s,
                     )
                     break
+                except ConnectionError as exc:
+                    close_reason = f"connection_error:{type(exc).__name__}"
+                    break
                 if plaintext.startswith(BINARY_FRAME_MAGIC):
                     msg = _decode_binary_frame(plaintext)
                 else:
                     msg = decode_msg(plaintext)
+                frames_in += 1
+                if log.isEnabledFor(logging.DEBUG):
+                    log.debug(
+                        "inbound %s frame %d: t=%s (caps_validated=%s)",
+                        channel.peer_short_id, frames_in,
+                        msg.get("t"), caps_validated,
+                    )
                 if not caps_validated:
                     # No application frame is accepted until the peer proves
                     # that its CAPS belongs to this exact transcript.  Allowing
@@ -7642,6 +7700,18 @@ class Daemon:
                     caps_validated = True
                     continue
                 await self._on_peer_message(channel, msg)
+            if close_reason == "peer_closed_eof":
+                # A peer hanging up without a protocol error is the single
+                # most confusing disconnect class (see the 2026-12-02 glare
+                # diagnosis). Record how long the channel lived and how much
+                # it carried so the teardown is attributable instead of a
+                # bare "peer disconnected".
+                log.info(
+                    "peer %s closed the channel (eof) after %.2fs, %d frame(s) in",
+                    channel.peer_short_id,
+                    time.monotonic() - channel_started,
+                    frames_in,
+                )
         except Exception as e:
             log.warning("peer loop error (%s): %s", channel.peer_short_id, e)
         finally:
@@ -7820,8 +7890,10 @@ class Daemon:
                 with contextlib.suppress(Exception):
                     self._inherit_rendezvous_urls_from(peer_fp, shared)
             log.info(
-                "peer caps from %s: %s features=%s",
+                "peer caps from %s: %s app_version=%s quic_port=%s features=%s",
                 peer_sid, channel.peer_caps["protocol"],
+                channel.peer_caps["app_version"],
+                msg.get("quic_port"),
                 channel.peer_caps["features"],
             )
             # v0.21.x identity rotation: opportunistic delivery of
@@ -16076,6 +16148,7 @@ class Daemon:
         """Prevent an authenticated peer from forging other devices' clocks."""
         validate_folder_manifest_causality(
             folder_name=folder_name, entries=entries, peer_fp=peer_fp, local=self.state,
+            self_fp=getattr(self.me, "fingerprint", None),
         )
 
     def _validate_folder_manifest_against_local_paths(
@@ -16518,7 +16591,11 @@ class Daemon:
         entries = self._sandbox_filter_manifest_entries(
             folder=f, peer_fp=peer_fp, entries=entries,
         )
-        if len(entries) != remote_count:
+        filtered_count = remote_count - len(entries)
+        if filtered_count and not entries:
+            # Nothing survivable: keep the strict, correlated rejection. A
+            # manifest whose every entry is policy-denied is refused outright
+            # so the sender is told explicitly (security contract).
             await self._send_folder_message(
                 channel,
                 make_msg(
@@ -16533,6 +16610,18 @@ class Daemon:
                 ),
             )
             return
+        if filtered_count:
+            # SOME entries were policy-filtered but others are acceptable.
+            # Rejecting the WHOLE manifest here left a shared folder
+            # permanently unconverged: one half-written __pycache__ entry made
+            # the peer retry and re-dial forever (2026-12-02). Converge on the
+            # accepted subset instead — the peer treats the excluded paths as
+            # not-wanted and stops offering them.
+            log.info(
+                "MANIFEST_PUSH from %s: %d of %d entries filtered by policy; "
+                "converging on the accepted subset",
+                peer_fp[:8], filtered_count, remote_count,
+            )
         try:
             # Reconciliation may hash unobserved local generations, fsync CAS
             # objects, and commit the crash journal at SQLite FULL durability.
@@ -16578,7 +16667,7 @@ class Daemon:
             folder_name=folder_name,
             source_root=str(remote_root),
             manifest_digest=str(manifest_digest),
-            entry_count=remote_count,
+            entry_count=len(entries),
             wants=wants,
             blob_sizes=wanted_sizes.items(),
             affected_paths=self._folder_sync_paths(entries),
@@ -24829,9 +24918,22 @@ class Daemon:
             ],
         }
 
-    async def _drop_outbound_session(self, peer_fp: str) -> None:
-        sess = self._outbound_sessions.pop(peer_fp, None)
+    async def _drop_outbound_session(
+        self, peer_fp: str, *, expected: OutboundSession | None = None,
+    ) -> None:
+        """Tear down and forget the outbound session for `peer_fp`.
+
+        Pass ``expected=sess`` to only drop that exact object: if a
+        concurrent opener already replaced it, leaving the replacement alone
+        is the difference between one dead channel being closed and a live
+        chat being cut mid-answer."""
+        sess = self._outbound_sessions.get(peer_fp)
         if sess is None:
+            return
+        if expected is not None and sess is not expected:
+            return
+        self._outbound_sessions.pop(peer_fp, None)
+        if not self._retire_outbound_session(sess):
             return
         self._cleanup_folder_channel_state(sess.channel, peer_fp)
         with contextlib.suppress(Exception):
@@ -24967,32 +25069,162 @@ class Daemon:
         # caller dials its own TCP connection while the others are
         # mid-handshake; the last to store wins and the rest race to
         # be torn down by the peer's per-fp cap.
-        create_lock = self._outbound_session_create_locks.get(peer_fp)
-        if create_lock is None:
-            create_lock = asyncio.Lock()
-            self._outbound_session_create_locks[peer_fp] = create_lock
-        async with create_lock:
+        #
+        # The lock only ever fences the cheap dict check. It is NEVER held
+        # across the liveness PING or the dial/handshake: the interactive
+        # send path calls this method, and a stalled peer must not be able
+        # to park every chat send behind a session probe for a whole ping
+        # deadline. Who performs the dial is arbitrated by a separate
+        # "dialing" marker so a caller that loses the race waits for the
+        # winner's result and then reuses it.
+        for _ in range(OUTBOUND_SESSION_OPEN_WAIT_ROUNDS):
             existing = self._outbound_sessions.get(peer_fp)
             now = time.time()
             if existing and now - existing.last_used <= OUTBOUND_SESSION_IDLE_S:
                 idle = now - existing.last_used
                 if idle <= OUTBOUND_SESSION_PING_AFTER_S:
                     return existing
+                # Re-probe outside the create lock. A session replaced by a
+                # concurrent opener is detected by identity and retried.
                 if await self._probe_outbound_session(existing):
-                    return existing
-                log.info(
-                    "outbound session probe failed for %s — reopening",
-                    peer.short_id,
+                    if self._outbound_sessions.get(peer_fp) is existing:
+                        return existing
+                else:
+                    log.info(
+                        "outbound session probe failed for %s — reopening",
+                        peer.short_id,
+                    )
+                if self._retire_outbound_session(existing):
+                    await self._drop_outbound_session(peer_fp, expected=existing)
+                # Whether we or a peer coroutine retired it, re-read: either
+                # the slot is empty (we dial) or a fresh session already there.
+                continue
+            dial_waiter = self._begin_outbound_session_dial(peer_fp)
+            if dial_waiter is not None:
+                # Somebody else owns the dial. Wait bounded and re-check.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        dial_waiter.wait(), timeout=OUTBOUND_SESSION_DIAL_WAIT_S,
+                    )
+                continue
+            try:
+                sess = await self._create_outbound_session_unlocked(
+                    peer,
+                    peer_fp,
+                    resume_pending=resume_pending,
+                    flush_pending=flush_pending,
                 )
-            await self._drop_outbound_session(peer_fp)
-            return await self._create_outbound_session_locked(
-                peer,
-                peer_fp,
-                resume_pending=resume_pending,
-                flush_pending=flush_pending,
-            )
+                return sess
+            finally:
+                self._end_outbound_session_dial(peer_fp)
+        # Every round found a session we could not validate, or a dial that
+        # never finished. Never loop forever inside a request: surface it and
+        # let the caller's retry/backoff policy own the next attempt.
+        raise RuntimeError(
+            f"session open to {peer.short_id}: could not obtain a live "
+            f"session after {OUTBOUND_SESSION_OPEN_WAIT_ROUNDS} rounds"
+        )
 
-    async def _create_outbound_session_locked(
+    def _begin_outbound_session_dial(self, peer_fp: str) -> asyncio.Event | None:
+        """Return None if the caller may dial `peer_fp` now, otherwise the
+        event that will be set when the current dial finishes.
+
+        Atomic because asyncio runs one callback at a time and this method
+        contains no awaits."""
+        waiter = self._outbound_session_dialing.get(peer_fp)
+        if waiter is not None:
+            return waiter
+        self._outbound_session_dialing[peer_fp] = waiter = asyncio.Event()
+        return None
+
+    def _end_outbound_session_dial(self, peer_fp: str) -> None:
+        waiter = self._outbound_session_dialing.pop(peer_fp, None)
+        if waiter is not None:
+            waiter.set()
+
+    @staticmethod
+    def _retire_outbound_session(sess: OutboundSession) -> bool:
+        """Atomically take ownership of a dead session for tearing down.
+
+        Returns False when another coroutine already retired it, so exactly
+        one caller closes a given channel (closing it twice raises inside the
+        channel's writer teardown)."""
+        if getattr(sess, "retired", False):
+            return False
+        sess.retired = True
+        return True
+
+    def _ensure_peer_keepalive(self, peer_fp: str) -> None:
+        """Start the per-peer keepalive task if a live channel needs one.
+
+        Called whenever an authenticated inbound channel or outbound session
+        appears. The task is a no-op while the peer has no live channel and
+        exits once it has had none for a window, so nothing leaks per peer."""
+        if not peer_fp or self.state is None:
+            return
+        if peer_fp in self._peer_keepalive_tasks:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._peer_keepalive_tasks[peer_fp] = self._track(
+            self._peer_keepalive_loop(peer_fp),
+        )
+
+    def _live_channel_for_keepalive(self, peer_fp: str) -> ch.Channel | None:
+        """Prefer the outbound session; fall back to an inbound channel."""
+        sess = self._outbound_sessions.get(peer_fp)
+        if sess is not None and not sess.retired:
+            return sess.channel
+        for channel in reversed(self._inbound_live_channels.get(peer_fp) or ()):
+            return channel
+        return None
+
+    async def _peer_keepalive_loop(self, peer_fp: str) -> None:
+        """Send a correlated PING on the live channel for `peer_fp` often
+        enough that neither side's PEER_IDLE_S receive deadline expires.
+
+        The PING is a single frame with no response read here: the peer's
+        receive loop answers with PONG, and that is the traffic which resets
+        BOTH read deadlines. A PING that cannot be written (dead socket,
+        Bob still awaiting the send chain) is simply retried on the next
+        tick; the normal send path owns detecting and replacing dead
+        sessions."""
+        idle_cycles = 0
+        try:
+            while not self._stop_serving.is_set():
+                await asyncio.sleep(HEARTBEAT_MIN_INTERVAL_S)
+                channel = self._live_channel_for_keepalive(peer_fp)
+                if channel is None:
+                    idle_cycles += 1
+                    # No channel for two full intervals: the peer went
+                    # offline. Exit; a fresh channel restarts the task.
+                    if idle_cycles >= 2:
+                        return
+                    continue
+                idle_cycles = 0
+                try:
+                    await asyncio.wait_for(
+                        channel.send(encode_msg(
+                            make_msg("PING", self.me.short_id),
+                        )),
+                        timeout=KEEPALIVE_SEND_DEADLINE_S,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # A channel that closes between the pick and the send,
+                    # or is still mid-cutover, is expected churn here.
+                    log.debug(
+                        "keepalive PING to %s not sent: %s",
+                        peer_fp[:8], exc,
+                    )
+        finally:
+            if self._peer_keepalive_tasks.get(peer_fp) is asyncio.current_task():
+                self._peer_keepalive_tasks.pop(peer_fp, None)
+
+    async def _create_outbound_session_unlocked(
         self,
         peer: Peer,
         peer_fp: str,
@@ -25000,12 +25232,21 @@ class Daemon:
         resume_pending: bool = True,
         flush_pending: bool = True,
     ) -> OutboundSession:
-        """Caller holds ``self._outbound_session_create_locks[peer_fp]``.
-        Performs the dial + handshake + dict-store under the lock so a
-        racing caller arriving on the same peer_fp finds the session
-        already in the dict by the time it gets to the check."""
-        now = time.time()
+        """Dial + handshake + dict-store for one peer.
 
+        Called only by the caller that won ``_begin_outbound_session_dial``
+        for this peer_fp; it does network I/O for the whole dial and must
+        not run under a lock any interactive send could be waiting on."""
+        now = time.time()
+        if log.isEnabledFor(logging.DEBUG):
+            # Attribute every outbound dial: a ~15-30s reconnect cadence is
+            # otherwise unattributable without a caller stack.
+            import traceback as _tb
+
+            stack = [f"{f.name}:{f.lineno}" for f in _tb.extract_stack()[-6:-1]]
+            log.debug(
+                "outbound dial to %s by %s", peer.short_id, " <- ".join(stack),
+            )
         reader, writer, regime = await self._dial_peer_with_regime(peer)
         # Audit fix: when the regime is "relay", _dial_peer_with_regime
         # stashes the inbound-pump task on the writer for cleanup.
@@ -25069,6 +25310,9 @@ class Daemon:
                 relay_pump_task=relay_pump,
             )
             self._outbound_sessions[peer_fp] = sess
+            # Idle pairs must not be torn down by the PEER_IDLE_S read
+            # deadline on either side; see _peer_keepalive_loop.
+            self._ensure_peer_keepalive(peer_fp)
             # v0.7.1: a fresh session means the peer just came back
             # online (or we just dialed them for the first time
             # this session). Schedule any pending outbox messages
@@ -25082,8 +25326,11 @@ class Daemon:
             # send_file() calls disable this while their just-created
             # "planning" row is still moving into offered/active; otherwise
             # the resume worker can race and recursively resend the same row.
+            # force does not mean "ignore the row's backoff window": a fresh
+            # session still respects next_retry_ms so an unrecoverable row
+            # cannot restart an offer/EOF storm on every reconnect.
             if resume_pending:
-                self._schedule_resume_paused(peer_fp, force=True)
+                self._schedule_resume_paused(peer_fp)
             return sess
         except Exception:
             with contextlib.suppress(Exception):
@@ -25500,7 +25747,7 @@ class Daemon:
                             peer_short_id=peer.short_id,
                         )
                         self._broadcast_tail(ev)
-                self._schedule_resume_paused(sess.peer_fp, force=True)
+                self._schedule_resume_paused(sess.peer_fp)
                 self._schedule_outbox_flush(sess.peer_fp)
                 return results
         except Exception:
@@ -25519,6 +25766,14 @@ class Daemon:
         mutation as successful.
         """
         self._assert_update_handoff_accepting_work()
+        if log.isEnabledFor(logging.DEBUG):
+            import traceback as _tb
+
+            stack = [f"{f.name}:{f.lineno}" for f in _tb.extract_stack()[-6:-1]]
+            log.debug(
+                "control dial to %s msg=%s by %s",
+                peer.short_id, msg.get("t"), " <- ".join(stack),
+            )
         reader, writer = await self._dial_peer(peer)
         try:
             # v0.20.7 (M1): bind expected responder pubkey to defeat UKS.
@@ -26086,6 +26341,7 @@ class Daemon:
         # the daemon ever talks to, and a fresh re-pair with the
         # same fingerprint would inherit the stale lock object.
         self._outbound_session_create_locks.pop(peer_fp, None)
+        self._outbound_session_dialing.pop(peer_fp, None)
         self._quic_dial_locks.pop(peer_fp, None)
         # Also clear capability-request/grant rate-limit windows so a
         # fresh re-pair starts with a clean budget.
@@ -26193,7 +26449,19 @@ class Daemon:
         # peer announces a public one, prefer the LAN one — same Wi-Fi
         # is fastest. The send-path's happy-eyeballs falls through if
         # the picked one is wrong.
+        queued = 0
         for host, port in cleaned:
+            endpoint_key = (peer_fp, str(host), int(port))
+            # Do not re-dial an endpoint we already hold verified, nor one
+            # whose verification is already running: each verification opens
+            # a fresh TCP channel to the peer, and a peer that re-announces
+            # the same endpoints (or replies to our reply) would otherwise
+            # start a dialect of the 30s connect/EOF storm.
+            if endpoint_key in self._endpoint_verify_ok:
+                continue
+            if endpoint_key in self._endpoint_verify_inflight:
+                continue
+            self._endpoint_verify_inflight.add(endpoint_key)
             task = asyncio.create_task(
                 self._verify_and_promote_endpoint(
                     peer_fp,
@@ -26206,9 +26474,10 @@ class Daemon:
             )
             self._endpoint_verify_tasks.add(task)
             task.add_done_callback(self._endpoint_verify_tasks.discard)
+            queued += 1
         log.info(
-            "ENDPOINT_UPDATE queued %d route verification(s) from %s",
-            len(cleaned), peer_sid,
+            "ENDPOINT_UPDATE queued %d route verification(s) from %s (skipped %d known)",
+            queued, peer_sid, len(cleaned) - queued,
         )
         # ACK so the sender's send_to() succeeds.
         await channel.send(encode_msg(make_msg(
@@ -26285,6 +26554,7 @@ class Daemon:
                     expires_ms=expires_ms,
                     metadata={"short_id": peer_sid},
                 )
+            self._endpoint_verify_ok.add((peer_fp, str(host), int(port)))
             log.info(
                 "ENDPOINT_UPDATE promoted verified route for %s: %s:%d",
                 peer_sid, host, port,
@@ -26309,6 +26579,7 @@ class Daemon:
                 peer_fp[:8], host, port, e,
             )
         finally:
+            self._endpoint_verify_inflight.discard((peer_fp, str(host), int(port)))
             if channel is not None:
                 with contextlib.suppress(Exception):
                     await channel.close()
@@ -26691,7 +26962,6 @@ class Daemon:
         last_ms = int(self._quic_endpoint_reply_last_ms.get(peer_fp, 0) or 0)
         if now_ms - last_ms < 30_000:
             return False
-        self._quic_endpoint_reply_last_ms[peer_fp] = now_ms
         from one_link import rendezvous_client
 
         peer_port = getattr(self, "_rendezvous_peer_port", 0)
@@ -26710,6 +26980,25 @@ class Daemon:
         ]
         if not endpoint_dicts:
             return False
+        # Convergence guard (2026-12-02 field fix): both daemons reply to a
+        # peer's ENDPOINT_UPDATE with their own, and the peer replies to that
+        # in turn. That reciprocal ping-pong is bounded only by the 30s
+        # throttle, so a healthy idle pair re-dials a fresh channel (and
+        # queues route-verification dials) every ~30s forever — the observed
+        # connect/CAPS/EOF storm. Send only when the endpoint+QUIC payload we
+        # tell THIS peer actually changed since the last time we told them.
+        payload_key = (
+            tuple(sorted(f"{d['host']}:{d['port']}" for d in endpoint_dicts)),
+            int(quic_port),
+        )
+        if self._quic_endpoint_reply_payload.get(peer_fp) == payload_key:
+            log.debug(
+                "endpoint update to %s unchanged — suppressing reciprocal reply",
+                peer_fp[:8],
+            )
+            return False
+        self._quic_endpoint_reply_last_ms[peer_fp] = now_ms
+        self._quic_endpoint_reply_payload[peer_fp] = payload_key
         try:
             peer_obj = await self.resolve_for_send(peer_fp)
             if peer_obj is None:
@@ -29072,6 +29361,9 @@ class Daemon:
                 if r.status in ("paused", "queued")
                 and r.direction == "out"
                 and not self._remote_commit_is_failstopped(r.id)
+                # ``force`` is an explicit operator/manual override (UI "retry"
+                # and tests); the automatic session-up path no longer forces,
+                # so a row parked by `_backoff_resume_row` waits for its window.
                 and (
                     force
                     or int((r.metadata or {}).get("next_retry_ms") or 0) <= now_ms
@@ -29182,10 +29474,17 @@ class Daemon:
                         "resume of %s deferred for %s: %s",
                         r.id, peer_fp[:8], e,
                     )
-                    # send_file's own except path stamped a fresh
-                    # paused/failed row; we don't double-write.
+                    if _is_transient_send_error(e):
+                        # send_file's own except path stamped a fresh
+                        # paused/failed row; we don't double-write.
+                        # A transport that died mid-offer (EOF between the
+                        # offer and its receipt) is a dead-session family:
+                        # back the row off so connection churn cannot turn
+                        # into an offer/EOF storm every reconnect.
+                        self._backoff_resume_row(r.id, e)
                     # First failure short-circuits — same logic as
-                    # outbox flush. Next session-up retries.
+                    # outbox flush. Next session-up (or the due-retry
+                    # pump once next_retry_ms elapses) retries.
                     break
             return {
                 "ok": True, "resumed": resumed, "errors": errors,
@@ -29195,6 +29494,48 @@ class Daemon:
                     ) if r.status == "paused" and r.direction == "out"
                 ),
             }
+
+    def _backoff_resume_row(self, transfer_id: str, exc: BaseException) -> None:
+        """Push a paused outbound row out of the due set after a transient
+        resume failure.
+
+        A row whose resume keeps dying on the wire (EOF between the offer and
+        its receipt, dead-session family) used to be retried on every
+        reconnect — and reconnects happen every ~30s while the healthy path
+        keeps the channel warm. That is an offer/EOF storm, not a resume. The
+        delay grows with the row's recorded attempt count up to a ceiling, so
+        a genuinely dead source stops hammering the peer while a recoverable
+        one still converges quickly.
+        """
+        if self.state is None:
+            return
+        try:
+            row = self.state.get_transfer(transfer_id)
+        except Exception:
+            return
+        if row is None:
+            return
+        meta = dict(row.metadata or {})
+        attempts = max(0, int(meta.get("resume_attempts") or 0)) + 1
+        delay_s = min(
+            RESUME_EOF_BACKOFF_MAX_S,
+            RESUME_EOF_BACKOFF_BASE_S * (2 ** min(attempts - 1, 8)),
+        )
+        now_ms = int(time.time() * 1000)
+        self._update_transfer(
+            transfer_id,
+            status="paused",
+            metadata={
+                **meta,
+                "resume_attempts": attempts,
+                "last_transient_error": f"{type(exc).__name__}: {exc}"[:500],
+                "next_retry_ms": now_ms + int(delay_s * 1000),
+            },
+        )
+        log.info(
+            "resume of %s backed off %.0fs after %d transient failure(s)",
+            transfer_id, delay_s, attempts,
+        )
 
     def _schedule_resume_paused(self, peer_fp: str, *, force: bool = False) -> None:
         """Fire-and-forget background resume. Called from the same

@@ -79,6 +79,40 @@ def _is_internal_relpath(rel_path: str) -> bool:
     )
 
 
+# Generated / tooling artifacts that must never enter a sync manifest. These
+# are machine-local, churn constantly, and occasionally appear with a missing
+# size (a half-written `__pycache__` entry carries size=None), which a peer's
+# policy filter then rejects — and rejecting ONE such entry used to fail the
+# whole manifest, so a shared folder never converged and the peer re-dialled
+# forever (2026-12-02 field diagnosis: `paper` / `__pycache__/*.pyc`).
+_GENERATED_DIR_NAMES = frozenset({
+    "__pycache__",
+    ".git",
+    ".hg",
+    ".svn",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".hypothesis",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".tox",
+})
+_GENERATED_FILE_SUFFIXES = (
+    ".pyc", ".pyo", ".pyd",
+)
+
+
+def _is_generated_artifact(rel_path: str) -> bool:
+    """Return whether ``rel_path`` is a build/tooling artifact to skip."""
+    parts = str(rel_path).replace("\\", "/").split("/")
+    if any(part in _GENERATED_DIR_NAMES for part in parts[:-1]):
+        return True
+    name = parts[-1] if parts else ""
+    return name.endswith(_GENERATED_FILE_SUFFIXES)
+
+
 def _safe_relpath(folder_root: Path, p: Path) -> Optional[str]:
     """Returns the file's path relative to folder_root using forward slashes,
     or None if p is not inside folder_root."""
@@ -973,10 +1007,14 @@ class FolderEngine:
                 "vclock": dict(row.get("vclock") or {}),
             }
             for row in self.state.list_manifest(name)
+            if not _is_generated_artifact(str(row.get("file_path") or ""))
         ]
 
     def manifest_root(self, name: str) -> str:
-        return manifest_root_for_entries(self.state.list_manifest(name))
+        return manifest_root_for_entries([
+            row for row in self.state.list_manifest(name)
+            if not _is_generated_artifact(str(row.get("file_path") or ""))
+        ])
 
     @staticmethod
     def _entry_from_state_row(row: dict | None) -> ManifestEntry | None:
@@ -2631,7 +2669,7 @@ class FolderEngine:
                 if rel is None:
                     complete = False
                     continue
-                if _is_internal_relpath(rel):
+                if _is_internal_relpath(rel) or _is_generated_artifact(rel):
                     continue
                 seen.add(rel)
                 self._reconcile_file(name, path)
@@ -2643,6 +2681,13 @@ class FolderEngine:
             return
         for row in self.state.list_manifest(name):
             rel_path = str(row.get("file_path") or "")
+            if _is_generated_artifact(rel_path):
+                # Purge stale generated-artifact rows (live or tombstone).
+                # A half-written __pycache__ entry carried size=None, so a
+                # peer's policy filter rejected the WHOLE manifest and the
+                # folder never converged (2026-12-02). Never offer these.
+                self.state.delete_manifest_entry(name, rel_path)
+                continue
             if row.get("blob_hash") is None or rel_path in seen:
                 continue
             if (name, rel_path) in self._pending_apply_guards:

@@ -9530,6 +9530,20 @@ class State:
         ).fetchall()
         return [self._row_to_manifest(r) for r in rows]
 
+    def delete_manifest_entry(self, folder_name: str, file_path: str) -> bool:
+        """Drop one CRDT row from a folder's manifest.
+
+        Used to purge stale generated-artifact rows (e.g. a half-written
+        ``__pycache__`` entry with size=None) that a peer's policy filter
+        would reject, which otherwise blocks whole-folder convergence.
+        """
+        with self._write_lock:
+            cur = self._conn.execute(
+                "DELETE FROM folder_manifest WHERE folder_name = ? AND file_path = ?",
+                (folder_name, file_path),
+            )
+            return cur.rowcount > 0
+
     def list_manifest_entries_by_blob(
         self,
         blob_hash: str,

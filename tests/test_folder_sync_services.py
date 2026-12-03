@@ -132,6 +132,35 @@ def test_peer_may_only_advance_its_own_clock_by_a_bounded_step() -> None:
         validate_folder_manifest_causality(folder_name="f", entries=[ok], peer_fp=SENDER, local=None)
 
 
+def test_peer_may_echo_our_own_clock_but_not_a_third_node() -> None:
+    """A peer relaying our own node's clock is convergence, not forgery.
+
+    2026-12-02 field bug: a peer echoed our node for a path whose local row we
+    had purged (a stale __pycache__ entry); the validator treated our own node
+    as unauthenticated, rejected the whole manifest every cycle, and the shared
+    folder never converged. Only a genuine third node stays prohibited.
+    """
+    me = "selfnode00000000"
+    # Local row already moved past the echoed counter: no advance -> fine.
+    local = LocalManifest([{"file_path": "a", "vclock": {me: 3}}])
+    echo = {**entry("a"), "vclock": {me: 3, SENDER: 1}}
+    validate_folder_manifest_causality(
+        folder_name="f", entries=[echo], peer_fp=SENDER, local=local, self_fp=me,
+    )
+    # Row purged locally (local counter 0): the echo advances our own node by
+    # more than nothing, which must still be accepted for self_fp.
+    purged = LocalManifest([])
+    validate_folder_manifest_causality(
+        folder_name="f", entries=[echo], peer_fp=SENDER, local=purged, self_fp=me,
+    )
+    # A genuine third node is still rejected even with self_fp supplied.
+    third = {**entry("a"), "vclock": {me: 3, "thirdnode0000000": 9}}
+    with pytest.raises(RuntimeError, match="unauthenticated clock node"):
+        validate_folder_manifest_causality(
+            folder_name="f", entries=[third], peer_fp=SENDER, local=purged, self_fp=me,
+        )
+
+
 def test_remote_paths_cannot_alias_or_straddle_local_files() -> None:
     local = LocalManifest([{"file_path": "Docs/report.txt"}, {"file_path": "notes"}])
     validate_folder_manifest_against_local_paths(

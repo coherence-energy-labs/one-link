@@ -292,14 +292,22 @@ def validate_folder_manifest_causality(
     entries: Iterable[dict],
     peer_fp: str,
     local: Optional[LocalManifestView],
+    self_fp: str | None = None,
 ) -> None:
     """Prevent an authenticated peer from forging other devices' clocks.
 
     Until manifest operations carry independent device signatures, a peer may
-    advance only its own vector-clock component (by a bounded step). Every
-    other component must already be present locally at an equal-or-newer
-    counter. This preserves direct multi-device convergence without giving one
+    advance its own vector-clock component (by a bounded step). Every other
+    component must already be present locally at an equal-or-newer counter.
+    This preserves direct multi-device convergence without giving one
     compromised peer a permanent causal-dominance primitive.
+
+    A peer is also allowed to carry *our own* node (``self_fp``) at an
+    advanced counter: that is the peer echoing an update it received from us,
+    not a forged third-party clock. Rejecting it broke convergence whenever a
+    path's local row had been removed locally (2026-12-02 field diagnosis:
+    a peer echoed our node for a purged ``__pycache__`` row and the folder
+    never converged). Only a genuine third node remains prohibited.
     """
 
     if local is None:
@@ -310,11 +318,15 @@ def validate_folder_manifest_causality(
         local_clock = dict(row.get("vclock") or {}) if row else {}
         for node, counter in dict(entry.get("vclock") or {}).items():
             local_counter = int(local_clock.get(node, 0) or 0)
-            if node == peer_fp:
+            if node == peer_fp or (self_fp is not None and node == self_fp):
                 if counter > local_counter + FOLDER_SYNC_MAX_CLOCK_ADVANCE:
                     raise RuntimeError("folder manifest vector clock jump exceeds policy")
             elif counter > local_counter:
-                raise RuntimeError("folder manifest advances an unauthenticated clock node")
+                raise RuntimeError(
+                    "folder manifest advances an unauthenticated clock node: "
+                    f"path={file_path!r} node={node[:16]} counter={counter} "
+                    f"local={local_counter} peer={peer_fp[:16]}"
+                )
 
 
 def validate_folder_manifest_against_local_paths(
